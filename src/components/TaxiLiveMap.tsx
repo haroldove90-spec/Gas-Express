@@ -1,0 +1,248 @@
+import React, { useEffect, useRef } from 'react';
+import {
+  AdvancedMarker,
+  Map as GoogleMap,
+  useMap,
+  type MapMouseEvent,
+} from '@vis.gl/react-google-maps';
+import { Crosshair, Flame, Fuel, Truck } from 'lucide-react';
+import { RouteLayer, type RouteMetrics } from './RouteLayer';
+import type { GasUnit, GeoPoint } from '../types';
+
+export const DEFAULT_MAP_CENTER: GeoPoint = { lat: 27.6784, lng: -105.1714 }; // Ciudad Camargo, Chihuahua
+
+interface GasLiveMapProps {
+  center: GeoPoint;
+  focusTarget?: GeoPoint | null;
+  focusNonce?: number;
+  userLocation?: GeoPoint | null;
+  deliveryLocation?: GeoPoint | null;
+  // Compatibility with origin/dest
+  origin?: GeoPoint | null;
+  destination?: GeoPoint | null;
+  units: GasUnit[];
+  highlightedUnitNumber?: number | null;
+  driverSelfUnitNumber?: number | null;
+  routeOrigin?: GeoPoint | null;
+  routeDestination?: GeoPoint | null;
+  routeStrokeColor?: string;
+  onRouteCalculated?: (metrics: RouteMetrics) => void;
+  onMapClick?: (point: GeoPoint) => void;
+  pickingHint?: string | null;
+  onRecenter?: () => void;
+}
+
+const CameraController: React.FC<{
+  target: GeoPoint | null | undefined;
+  nonce: number;
+  center: GeoPoint;
+  userLocation: GeoPoint | null;
+}> = ({ target, nonce, center, userLocation }) => {
+  const map = useMap();
+  const lastNonceRef = useRef(0);
+  const userLocationCenteredRef = useRef(false);
+  const initialCenterDoneRef = useRef(false);
+
+  useEffect(() => {
+    if (!map) return;
+
+    // 1. Explicit pan requests via focusNonce
+    if (target && nonce > 0 && nonce !== lastNonceRef.current) {
+      lastNonceRef.current = nonce;
+      map.panTo(target);
+      const currentZoom = map.getZoom();
+      if (!currentZoom || currentZoom < 15) {
+        map.setZoom(16);
+      }
+      return;
+    }
+
+    // 2. Automatic pan as soon as live userLocation resolves
+    if (userLocation && !userLocationCenteredRef.current) {
+      userLocationCenteredRef.current = true;
+      map.panTo(userLocation);
+      const currentZoom = map.getZoom();
+      if (!currentZoom || currentZoom < 15) {
+        map.setZoom(16);
+      }
+      return;
+    }
+
+    // 3. Fallback initial pan to center on mount
+    if (!initialCenterDoneRef.current && center) {
+      initialCenterDoneRef.current = true;
+      map.panTo(center);
+      const currentZoom = map.getZoom();
+      if (!currentZoom || currentZoom < 13) {
+        map.setZoom(14);
+      }
+    }
+  }, [map, target, nonce, center, userLocation]);
+
+  return null;
+};
+
+export const TaxiLiveMap: React.FC<GasLiveMapProps> = ({
+  center,
+  focusTarget,
+  focusNonce = 0,
+  userLocation = null,
+  deliveryLocation = null,
+  origin = null,
+  destination = null,
+  units,
+  highlightedUnitNumber = null,
+  driverSelfUnitNumber = null,
+  routeOrigin,
+  routeDestination,
+  routeStrokeColor = '#2563EB',
+  onRouteCalculated,
+  onMapClick,
+  pickingHint = null,
+  onRecenter,
+}) => {
+  const handleMapClick = (event: MapMouseEvent) => {
+    if (!onMapClick || !event.detail.latLng) return;
+    onMapClick({
+      lat: event.detail.latLng.lat,
+      lng: event.detail.latLng.lng,
+    });
+  };
+
+  const visibleUnits = units.filter(
+    (u) =>
+      u.location !== null &&
+      (u.status !== 'offline' ||
+        u.unitNumber === highlightedUnitNumber ||
+        u.unitNumber === driverSelfUnitNumber)
+  );
+
+  const effectiveDeliveryLocation = deliveryLocation || destination || origin;
+
+  return (
+    <div className="relative w-full h-full overflow-hidden bg-neutral-100">
+      <GoogleMap
+        defaultCenter={center}
+        defaultZoom={15}
+        mapId="DEMO_MAP_ID"
+        gestureHandling="greedy"
+        disableDefaultUI={false}
+        streetViewControl={false}
+        mapTypeControl={false}
+        fullscreenControl={false}
+        internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+        onClick={handleMapClick}
+        className="w-full h-full"
+      >
+        <CameraController
+          target={focusTarget}
+          nonce={focusNonce}
+          center={center}
+          userLocation={userLocation}
+        />
+
+        {/* Route Polyline (Modern Routes API) from Truck to Customer Address */}
+        <RouteLayer
+          origin={routeOrigin ?? null}
+          destination={routeDestination ?? null}
+          strokeColor={routeStrokeColor}
+          onRouteCalculated={onRouteCalculated}
+        />
+
+        {/* Live Customer GPS Dot */}
+        {userLocation && (
+          <AdvancedMarker position={userLocation} title="Tu ubicación GPS" zIndex={25}>
+            <div className="relative flex items-center justify-center">
+              <div className="w-9 h-9 rounded-full bg-blue-500/20 flex items-center justify-center animate-pulse">
+                <div className="w-4 h-4 rounded-full bg-blue-600 border-[2.5px] border-white shadow-md" />
+              </div>
+            </div>
+          </AdvancedMarker>
+        )}
+
+        {/* Customer Delivery Address Marker */}
+        {effectiveDeliveryLocation && (
+          <AdvancedMarker position={effectiveDeliveryLocation} title="Domicilio de entrega" zIndex={35}>
+            <div className="flex flex-col items-center">
+              <div className="px-2.5 py-1 mb-1 rounded-lg bg-blue-600 text-white text-[11px] font-bold shadow-lg flex items-center gap-1 whitespace-nowrap">
+                <Flame className="w-3.5 h-3.5 text-amber-300 fill-amber-300 shrink-0" />
+                <span>Punto de Entrega</span>
+              </div>
+              <div className="w-5 h-5 rounded-full bg-blue-600 border-[3px] border-white shadow-xl" />
+            </div>
+          </AdvancedMarker>
+        )}
+
+        {/* Real-Time Fleet Units (Pipas y Camionetas de Cilindros) */}
+        {visibleUnits.map((unit) => {
+          if (!unit.location) return null;
+          const isHighlighted =
+            unit.unitNumber === highlightedUnitNumber ||
+            unit.unitNumber === driverSelfUnitNumber;
+          const isPipa = unit.type === 'pipa';
+
+          return (
+            <AdvancedMarker
+              key={unit.unitNumber}
+              position={{ lat: unit.location.lat, lng: unit.location.lng }}
+              title={`Unidad ${unit.unitNumber} (${isPipa ? 'Pipa' : 'Cilindros'})${
+                unit.driverName ? ` · ${unit.driverName}` : ''
+              }`}
+              zIndex={isHighlighted ? 50 : 20}
+            >
+              <div className="flex flex-col items-center">
+                <div
+                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded-xl border-2 border-white shadow-xl font-display text-xs font-bold tabular-nums whitespace-nowrap transition-transform ${
+                    isHighlighted
+                      ? 'bg-blue-600 text-white scale-110 ring-4 ring-blue-500/30'
+                      : isPipa
+                      ? 'bg-neutral-900 text-white'
+                      : 'bg-emerald-700 text-white'
+                  }`}
+                >
+                  {isPipa ? (
+                    <Fuel className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  ) : (
+                    <Truck className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  )}
+                  <span>
+                    {isPipa ? 'Pipa' : 'Gas'} #{unit.unitNumber}
+                  </span>
+                </div>
+                <div
+                  className={`w-2.5 h-2.5 rotate-45 -mt-1.5 border-r-2 border-b-2 border-white ${
+                    isHighlighted
+                      ? 'bg-blue-600'
+                      : isPipa
+                      ? 'bg-neutral-900'
+                      : 'bg-emerald-700'
+                  }`}
+                />
+              </div>
+            </AdvancedMarker>
+          );
+        })}
+      </GoogleMap>
+
+      {/* Map Picking Banner */}
+      {pickingHint && (
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 px-4 py-2.5 rounded-xl bg-neutral-900/95 text-white text-xs sm:text-sm font-semibold shadow-xl border border-neutral-700 backdrop-blur-sm whitespace-nowrap">
+          {pickingHint}
+        </div>
+      )}
+
+      {/* Recenter GPS Button */}
+      {onRecenter && (
+        <button
+          type="button"
+          onClick={onRecenter}
+          className="absolute bottom-4 right-3 z-20 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-white border border-neutral-200 text-neutral-800 shadow-lg hover:bg-neutral-50 active:scale-[0.97] transition-all cursor-pointer"
+          title="Centrar en mi ubicación"
+          aria-label="Centrar en mi ubicación"
+        >
+          <Crosshair className="w-5 h-5 text-blue-600" />
+        </button>
+      )}
+    </div>
+  );
+};

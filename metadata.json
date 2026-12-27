@@ -1,0 +1,10 @@
+{
+  "name": "Remix Servicios de llenado de gas",
+  "description": "Aplicación de solicitud de servicios de gas y rastreo de camionetas de surtidoras de gas en tiempo real para pasajeros",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

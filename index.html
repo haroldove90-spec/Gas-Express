@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <script>
+      // Suppress benign dev container HMR WebSocket logs and unhandled rejections
+      (function () {
+        var origError = console.error;
+        console.error = function () {
+          var msg = Array.prototype.slice.call(arguments).map(function (a) {
+            return (a && (a.message || a.stack || String(a))) || '';
+          }).join(' ');
+          if (msg.indexOf('WebSocket') !== -1 || msg.indexOf('[vite]') !== -1 || msg.indexOf('@vite/client') !== -1) {
+            return;
+          }
+          origError.apply(console, arguments);
+        };
+
+        var OriginalWebSocket = window.WebSocket;
+        if (OriginalWebSocket) {
+          window.WebSocket = function (url, protocols) {
+            var isViteHmr =
+              protocols === 'vite-hmr' ||
+              (Array.isArray(protocols) && protocols.indexOf('vite-hmr') !== -1) ||
+              (typeof url === 'string' && (url.indexOf('vite') !== -1 || url.indexOf('hmr') !== -1));
+
+            if (isViteHmr) {
+              var dummy = document.createElement('span');
+              dummy.binaryType = 'blob';
+              dummy.readyState = 1;
+              dummy.bufferedAmount = 0;
+              dummy.extensions = '';
+              dummy.protocol = 'vite-hmr';
+              dummy.url = String(url);
+              dummy.send = function () {};
+              dummy.close = function () {
+                dummy.readyState = 3;
+                if (dummy.onclose) dummy.onclose({ wasClean: true });
+              };
+              setTimeout(function () {
+                dummy.readyState = 1;
+                if (dummy.onopen) dummy.onopen({ type: 'open' });
+                dummy.dispatchEvent(new Event('open'));
+              }, 30);
+              return dummy;
+            }
+            return new OriginalWebSocket(url, protocols);
+          };
+          window.WebSocket.prototype = OriginalWebSocket.prototype;
+          window.WebSocket.CONNECTING = 0;
+          window.WebSocket.OPEN = 1;
+          window.WebSocket.CLOSING = 2;
+          window.WebSocket.CLOSED = 3;
+        }
+      })();
+      window.addEventListener('error', function (e) {
+        if (e && e.message && (e.message.indexOf('WebSocket') !== -1 || e.message.indexOf('@vite/client') !== -1 || e.message.indexOf('[vite]') !== -1)) {
+          e.stopImmediatePropagation();
+          e.preventDefault();
+        }
+      }, true);
+      window.addEventListener('unhandledrejection', function (e) {
+        var reason = e && (e.reason && (e.reason.message || String(e.reason)));
+        if (reason && (reason.indexOf('WebSocket') !== -1 || reason.indexOf('@vite/client') !== -1 || reason.indexOf('[vite]') !== -1)) {
+          e.stopImmediatePropagation();
+          e.preventDefault();
+        }
+      });
+    </script>
+    <title>Gas Express - Pedidos de Gas a Domicilio</title>
+
+    <meta
+      name="description"
+      content="Aplicación de solicitud de servicios de gas y rastreo de camionetas de surtidoras de gas y pipas en tiempo real."
+    />
+    <meta property="og:title" content="Gas Express - Pedidos de Gas a Domicilio" />
+    <meta
+      property="og:description"
+      content="Solicita tu gas para tanque estacionario o cilindro con precios oficiales y rastreo de pipa en tiempo real."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#2563EB" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="GasExpress" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-white text-neutral-900 antialiased selection:bg-blue-600/15 selection:text-black">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
