@@ -478,8 +478,9 @@ async function startServer() {
         b.cylinderQuantity
       );
 
+    const suppliedId = sanitizeText(b.id, 64);
     const order: GasOrder = {
-      id: `gas_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      id: suppliedId || `gas_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       customerId,
       customerName,
       customerPhone,
@@ -527,7 +528,7 @@ async function startServer() {
       cancelledAt: null,
     };
 
-    state.orders = [order, ...state.orders].slice(0, 150);
+    state.orders = [order, ...state.orders.filter((o) => o.id !== order.id)].slice(0, 150);
     state.rides = state.orders;
     schedulePersist();
     broadcastState();
@@ -536,6 +537,38 @@ async function startServer() {
 
   app.post('/api/orders', handleCreateOrder);
   app.post('/api/rides', handleCreateOrder); // backward-compatible alias
+
+  // Driver or Admin releases an order back to pending queue
+  app.post('/api/orders/:orderId/release', (req, res) => {
+    const orderId = req.params.orderId;
+    const order = state.orders.find((o) => o.id === orderId);
+    if (!order) {
+      res.status(404).json({ error: 'Pedido no encontrado.' });
+      return;
+    }
+    const prevUnit = order.assignedUnitNumber;
+    order.status = 'pending';
+    order.assignedUnitNumber = null;
+    order.driverName = null;
+    order.driverPhone = null;
+    order.assignedAt = null;
+    order.arrivedAt = null;
+    order.supplyingAt = null;
+
+    if (prevUnit) {
+      const unit = state.units.find((u) => u.unitNumber === prevUnit);
+      if (unit && unit.activeOrderId === order.id) {
+        unit.activeOrderId = null;
+        unit.status = 'available';
+        unit.updatedAt = Date.now();
+      }
+    }
+
+    state.rides = state.orders;
+    schedulePersist();
+    broadcastState();
+    res.json({ order, ride: order });
+  });
 
   // Driver accepts order
   const handleAcceptOrder = (req: express.Request, res: express.Response) => {

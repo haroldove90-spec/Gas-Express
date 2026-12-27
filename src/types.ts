@@ -189,6 +189,7 @@ export interface DriverProfile {
   name: string;
   phone: string;
   plate?: string;
+  role?: 'driver' | 'admin';
 }
 
 export const DEFAULT_GAS_SETTINGS: GasPricingSettings = {

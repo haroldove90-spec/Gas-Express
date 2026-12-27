@@ -20,12 +20,21 @@ import type {
   TankLocation,
   UnitStatus,
   UnitType,
+  UserRole,
 } from '../types';
 import { DEFAULT_GAS_SETTINGS, DEFAULT_UNITS } from '../types';
 
 const LOCAL_STATE_KEY = 'gas_dispatch_local_state';
 const NOTIFICATIONS_STORAGE_KEY = 'gas_app_notifications';
 const SETTINGS_STORAGE_KEY = 'gas_app_settings';
+
+export interface DispatchSyncContext {
+  role: UserRole | null;
+  customerId?: string | null;
+  driverUnitNumber?: number | null;
+  driverUnitType?: UnitType | null;
+  isAdmin?: boolean;
+}
 
 interface SupabaseGasUnitRow {
   unit_number: number;
@@ -97,6 +106,26 @@ interface SupabaseGasSettingsRow {
   company_name?: string | null;
   weekly_price_notice?: string | null;
   updated_at?: string | null;
+}
+
+function approxMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371000;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLng = ((lng2 - lng1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function isUnitCompatibleWithService(unitType: UnitType | null | undefined, serviceType: ServiceType): boolean {
+  if (!unitType || unitType === 'mixto') return true;
+  if (unitType === 'pipa') return serviceType === 'estacionario';
+  if (unitType === 'camioneta_cilindros') return serviceType === 'cilindro';
+  return true;
 }
 
 function mapSupabaseUnit(row: SupabaseGasUnitRow): GasUnit {
@@ -261,17 +290,45 @@ function loadSavedNotifications(): AppNotification[] {
   return [];
 }
 
-export function useDispatchSync() {
+export function useDispatchSync(syncContext?: DispatchSyncContext) {
   const [state, setState] = useState<DispatchState>(loadLocalState);
   const [isConnected, setIsConnected] = useState<boolean>(true);
   const [notifications, setNotifications] = useState<AppNotification[]>(loadSavedNotifications);
   const [toastNotification, setToastNotification] = useState<AppNotification | null>(null);
 
+  const stateRef = useRef<DispatchState>(state);
+  stateRef.current = state;
+
+  const contextRef = useRef<DispatchSyncContext | undefined>(syncContext);
+  contextRef.current = syncContext;
+
+  // Single source of truth flag: once Supabase tables respond cleanly, disable local WS/API overrides
+  const supabaseActiveRef = useRef<boolean>(false);
   const socketRef = useRef<WebSocket | null>(null);
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const realtimeChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
 
+  // Deduplicate realtime alerts triggered by our own local mutations
+  const recentLocalMutationsRef = useRef<Map<string, number>>(new Map());
+  // Throttle GPS writes to Supabase
+  const lastGpsWriteRef = useRef<{ ts: number; lat: number; lng: number } | null>(null);
+
   const unreadCount = notifications.filter((n) => !n.read).length;
+
+  const markLocalMutation = useCallback((key: string) => {
+    const now = Date.now();
+    recentLocalMutationsRef.current.set(key, now);
+    // Prune entries older than 8s
+    for (const [k, t] of recentLocalMutationsRef.current.entries()) {
+      if (now - t > 8000) recentLocalMutationsRef.current.delete(k);
+    }
+  }, []);
+
+  const wasRecentLocalMutation = useCallback((key: string) => {
+    const t = recentLocalMutationsRef.current.get(key);
+    if (!t) return false;
+    return Date.now() - t < 8000;
+  }, []);
 
   const triggerNotification = useCallback(
     (
@@ -280,6 +337,11 @@ export function useDispatchSync() {
       soundType: SoundType = 'general',
       targetRole: 'customer' | 'driver' | 'admin' | 'passenger' | 'all' = 'all'
     ) => {
+      const normalizedRole = (targetRole === 'passenger' ? 'customer' : targetRole) as
+        | 'customer'
+        | 'driver'
+        | 'admin'
+        | 'all';
       const newNotification: AppNotification = {
         id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         title,
@@ -289,16 +351,8 @@ export function useDispatchSync() {
         soundType,
         timestamp: Date.now(),
         read: false,
-        role: (targetRole === 'passenger' ? 'customer' : targetRole) as
-          | 'customer'
-          | 'driver'
-          | 'admin'
-          | 'all',
-        targetRole: (targetRole === 'passenger' ? 'customer' : targetRole) as
-          | 'customer'
-          | 'driver'
-          | 'admin'
-          | 'all',
+        role: normalizedRole,
+        targetRole: normalizedRole,
       };
 
       setNotifications((prev) => {
@@ -346,12 +400,122 @@ export function useDispatchSync() {
     setState((prev) => {
       const next = updater(prev);
       next.rides = next.orders;
+      stateRef.current = next;
       saveLocalState(next);
       return next;
     });
   }, []);
 
-  // Fetch initial state from Supabase first, then fallback/merge with local server
+  // Notify receiving devices when remote Realtime changes arrive
+  const handleRemoteOrderEvent = useCallback(
+    (eventType: 'INSERT' | 'UPDATE', updated: GasOrder, previous?: GasOrder) => {
+      const ctx = contextRef.current;
+      if (!ctx?.role) return;
+
+      const mutKey = `${updated.id}:${updated.status}`;
+      if (wasRecentLocalMutation(mutKey)) return;
+
+      const isCustomerRole = ctx.role === 'customer' || ctx.role === 'passenger';
+      const isDriverRole = ctx.role === 'driver';
+
+      // 1. Driver / Admin notified on brand new pending order (or order released back to pending)
+      if (
+        isDriverRole &&
+        updated.status === 'pending' &&
+        (eventType === 'INSERT' || (previous && previous.status !== 'pending'))
+      ) {
+        if (ctx.isAdmin || isUnitCompatibleWithService(ctx.driverUnitType, updated.serviceType)) {
+          const svc =
+            updated.serviceType === 'estacionario'
+              ? 'Pipa Estacionario'
+              : `${updated.cylinderQuantity || 1}x Cilindro ${updated.cylinderType || '30kg'}`;
+          triggerNotification(
+            '🔥 Nuevo Pedido de Gas',
+            `${updated.customerName} solicita ${svc} en ${updated.deliveryLocation.address}.`,
+            'new_request',
+            'driver'
+          );
+        }
+        return;
+      }
+
+      // 2. Driver notified if customer or admin cancelled their assigned order
+      if (
+        isDriverRole &&
+        previous &&
+        previous.status !== 'cancelled' &&
+        updated.status === 'cancelled' &&
+        (previous.assignedUnitNumber === ctx.driverUnitNumber ||
+          updated.assignedUnitNumber === ctx.driverUnitNumber)
+      ) {
+        triggerNotification(
+          '❌ Pedido Cancelado',
+          `El pedido de ${updated.customerName} fue cancelado.`,
+          'trip_cancelled',
+          'driver'
+        );
+        return;
+      }
+
+      // 3. Customer notified on status transitions for their own order
+      if (
+        isCustomerRole &&
+        ctx.customerId &&
+        updated.customerId === ctx.customerId &&
+        previous &&
+        previous.status !== updated.status
+      ) {
+        if (updated.status === 'en_route') {
+          triggerNotification(
+            '🚛 ¡Unidad de Gas en Camino!',
+            `La unidad #${updated.assignedUnitNumber || ''} (${
+              updated.driverName || 'Operador'
+            }) va hacia tu domicilio.`,
+            'driver_assigned',
+            'customer'
+          );
+        } else if (updated.status === 'arrived') {
+          triggerNotification(
+            '📍 ¡La unidad de gas está afuera!',
+            'El repartidor llegó a tu domicilio. Por favor acércate a la puerta.',
+            'driver_arrived',
+            'customer'
+          );
+        } else if (updated.status === 'supplying') {
+          triggerNotification(
+            '⛽ Suministrando Gas',
+            'El surtido o entrega de tu gas está en proceso.',
+            'supplying',
+            'customer'
+          );
+        } else if (updated.status === 'completed') {
+          triggerNotification(
+            '✅ ¡Servicio Completado!',
+            `Suministro finalizado por $${updated.finalTotal || updated.estimatedTotal} MXN. ¡Gracias por tu preferencia!`,
+            'trip_completed',
+            'customer'
+          );
+        } else if (updated.status === 'cancelled') {
+          triggerNotification(
+            '❌ Pedido Cancelado',
+            'Tu pedido de gas ha sido cancelado.',
+            'trip_cancelled',
+            'customer'
+          );
+        } else if (updated.status === 'pending' && previous.status !== 'pending') {
+          triggerNotification(
+            '🔄 Reasignando Unidad',
+            'Estamos asignando otra unidad cercana a tu domicilio.',
+            'general',
+            'customer'
+          );
+        }
+      }
+    },
+    [triggerNotification, wasRecentLocalMutation]
+  );
+
+  // Fetch initial state from Supabase first; fallback to local server only if Supabase tables unavailable
   const fetchState = useCallback(async () => {
     let loadedFromSupabase = false;
 
@@ -359,12 +523,19 @@ export function useDispatchSync() {
       try {
         const [unitsRes, ordersRes, settingsRes] = await Promise.all([
           supabase.from('gas_units').select('*').order('unit_number', { ascending: true }),
-          supabase.from('gas_orders').select('*').order('created_at', { ascending: false }).limit(120),
+          supabase
+            .from('gas_orders')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(150),
           supabase.from('gas_settings').select('*').eq('id', 'default').maybeSingle(),
         ]);
 
         if (!unitsRes.error && !ordersRes.error) {
           loadedFromSupabase = true;
+          supabaseActiveRef.current = true;
+          setIsConnected(true);
+
           const mappedUnits = (unitsRes.data || []).map((row) =>
             mapSupabaseUnit(row as SupabaseGasUnitRow)
           );
@@ -375,6 +546,14 @@ export function useDispatchSync() {
             !settingsRes.error && settingsRes.data
               ? mapSupabaseSettings(settingsRes.data as SupabaseGasSettingsRow)
               : null;
+
+          if (mappedSettings) {
+            try {
+              localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(mappedSettings));
+            } catch {
+              // ignore
+            }
+          }
 
           commitState((prev) => ({
             units: mappedUnits.length > 0 ? mappedUnits : prev.units,
@@ -388,7 +567,7 @@ export function useDispatchSync() {
       }
     }
 
-    if (!loadedFromSupabase) {
+    if (!loadedFromSupabase && !supabaseActiveRef.current) {
       try {
         const res = await fetch('/api/state');
         if (res.ok) {
@@ -408,63 +587,79 @@ export function useDispatchSync() {
     }
   }, [commitState]);
 
-  // Connect local WebSocket for instant dev/fallback sync
+  // Initial load + fallback WebSocket (ignored whenever Supabase is active)
   useEffect(() => {
     let unmounted = false;
 
-    function connect() {
-      if (unmounted) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${protocol}//${window.location.host}/ws`;
+    void fetchState().then(() => {
+      // Only open local WS if Supabase is NOT active
+      if (unmounted || supabaseActiveRef.current) return;
 
-      try {
-        const ws = new WebSocket(wsUrl);
-        socketRef.current = ws;
+      function connectWs() {
+        if (unmounted || supabaseActiveRef.current) return;
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const wsUrl = `${protocol}//${window.location.host}/ws`;
 
-        ws.onopen = () => {
-          if (unmounted) return;
-          setIsConnected(true);
-        };
+        try {
+          const ws = new WebSocket(wsUrl);
+          socketRef.current = ws;
 
-        ws.onmessage = (event) => {
-          if (unmounted) return;
-          try {
-            const data = JSON.parse(event.data);
-            if ((data.type === 'sync' || data.type === 'init') && data.state) {
-              commitState((prev) => ({
-                units: data.state.units || prev.units,
-                orders: data.state.orders || data.state.rides || prev.orders,
-                rides: data.state.orders || data.state.rides || prev.orders,
-                settings: data.state.settings || prev.settings,
-              }));
+          ws.onopen = () => {
+            if (unmounted) return;
+            setIsConnected(true);
+          };
+
+          ws.onmessage = (event) => {
+            if (unmounted || supabaseActiveRef.current) return;
+            try {
+              const data = JSON.parse(event.data);
+              if ((data.type === 'sync' || data.type === 'init') && data.state) {
+                const incomingOrders: GasOrder[] =
+                  data.state.orders || data.state.rides || stateRef.current.orders;
+                if (data.type === 'sync') {
+                  for (const ord of incomingOrders) {
+                    const prev = stateRef.current.orders.find((o) => o.id === ord.id);
+                    if (!prev) {
+                      handleRemoteOrderEvent('INSERT', ord);
+                    } else if (prev.status !== ord.status) {
+                      handleRemoteOrderEvent('UPDATE', ord, prev);
+                    }
+                  }
+                }
+                commitState((prev) => ({
+                  units: data.state.units || prev.units,
+                  orders: incomingOrders,
+                  rides: incomingOrders,
+                  settings: data.state.settings || prev.settings,
+                }));
+              }
+            } catch {
+              // ignore
             }
-          } catch {
-            // ignore
-          }
-        };
+          };
 
-        ws.onclose = () => {
-          if (unmounted) return;
-          reconnectTimeoutRef.current = setTimeout(connect, 4000);
-        };
+          ws.onclose = () => {
+            if (unmounted || supabaseActiveRef.current) return;
+            reconnectTimeoutRef.current = setTimeout(connectWs, 4000);
+          };
 
-        ws.onerror = () => {
-          ws.close();
-        };
-      } catch {
-        reconnectTimeoutRef.current = setTimeout(connect, 4000);
+          ws.onerror = () => {
+            ws.close();
+          };
+        } catch {
+          reconnectTimeoutRef.current = setTimeout(connectWs, 4000);
+        }
       }
-    }
 
-    connect();
-    void fetchState();
+      connectWs();
+    });
 
     return () => {
       unmounted = true;
       if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
       if (socketRef.current) socketRef.current.close();
     };
-  }, [commitState, fetchState]);
+  }, [commitState, fetchState, handleRemoteOrderEvent]);
 
   // Supabase Realtime Postgres Changes subscription
   useEffect(() => {
@@ -477,6 +672,7 @@ export function useDispatchSync() {
           'postgres_changes',
           { event: '*', schema: 'public', table: 'gas_units' },
           (payload) => {
+            supabaseActiveRef.current = true;
             if (payload.eventType === 'DELETE') {
               const oldRow = payload.old as { unit_number?: number };
               if (oldRow?.unit_number) {
@@ -501,6 +697,7 @@ export function useDispatchSync() {
           'postgres_changes',
           { event: '*', schema: 'public', table: 'gas_orders' },
           (payload) => {
+            supabaseActiveRef.current = true;
             if (payload.eventType === 'DELETE') {
               const oldRow = payload.old as { id?: string };
               if (oldRow?.id) {
@@ -511,6 +708,9 @@ export function useDispatchSync() {
               }
             } else if (payload.new) {
               const updated = mapSupabaseOrder(payload.new as SupabaseGasOrderRow);
+              const previous = stateRef.current.orders.find((o) => o.id === updated.id);
+              const evtType = payload.eventType === 'INSERT' ? 'INSERT' : 'UPDATE';
+
               commitState((prev) => {
                 const exists = prev.orders.some((o) => o.id === updated.id);
                 const orders = exists
@@ -518,6 +718,8 @@ export function useDispatchSync() {
                   : [updated, ...prev.orders];
                 return { ...prev, orders, rides: orders };
               });
+
+              handleRemoteOrderEvent(evtType, updated, previous);
             }
           }
         )
@@ -525,8 +727,14 @@ export function useDispatchSync() {
           'postgres_changes',
           { event: '*', schema: 'public', table: 'gas_settings' },
           (payload) => {
+            supabaseActiveRef.current = true;
             if (payload.new) {
               const updated = mapSupabaseSettings(payload.new as SupabaseGasSettingsRow);
+              try {
+                localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(updated));
+              } catch {
+                // ignore
+              }
               commitState((prev) => ({ ...prev, settings: updated }));
             }
           }
@@ -534,6 +742,11 @@ export function useDispatchSync() {
         .subscribe((status) => {
           if (status === 'SUBSCRIBED') {
             setIsConnected(true);
+            // Close local fallback socket if Supabase Realtime is live
+            if (socketRef.current) {
+              socketRef.current.close();
+              socketRef.current = null;
+            }
           }
         });
 
@@ -545,36 +758,44 @@ export function useDispatchSync() {
     } catch {
       // ignore
     }
-  }, [commitState]);
+  }, [commitState, handleRemoteOrderEvent]);
 
   // --- ACTIONS ---
 
-  // Register or login driver unit
+  // Register or restore driver session without clobbering active/busy state or unit metadata
   const registerDriverSession = useCallback(
     async (
       unitNumber: number,
       driverName: string,
       driverPhone: string,
-      status: UnitStatus = 'available',
+      requestedStatus: UnitStatus = 'available',
       plate?: string,
       type: UnitType = 'pipa'
     ) => {
       const nowIso = new Date().toISOString();
+      const existingUnit = stateRef.current.units.find((u) => u.unitNumber === unitNumber);
+      const effectiveStatus: UnitStatus = existingUnit?.activeOrderId ? 'busy' : requestedStatus;
+
       commitState((prev) => {
         const exists = prev.units.some((u) => u.unitNumber === unitNumber);
         if (!exists) {
           const newUnit: GasUnit = {
-            id: `unit_${Date.now()}_${unitNumber}`,
+            id: `unit-${unitNumber}`,
             unitNumber,
             type,
             driverName,
             driverPhone,
             plate: plate || `GAS-${unitNumber}`,
-            capacityDescription: type === 'pipa' ? 'Pipa Estacionario' : 'Camioneta Cilindros',
-            status,
+            capacityDescription:
+              type === 'pipa'
+                ? 'Pipa Estacionario'
+                : type === 'mixto'
+                ? 'Unidad Mixta'
+                : 'Camioneta Cilindros',
+            status: effectiveStatus,
             location: null,
             activeOrderId: null,
-            availableSince: Date.now(),
+            availableSince: effectiveStatus === 'available' ? Date.now() : null,
             updatedAt: Date.now(),
           };
           return {
@@ -584,7 +805,18 @@ export function useDispatchSync() {
         }
         const units = prev.units.map((u) =>
           u.unitNumber === unitNumber
-            ? { ...u, driverName, driverPhone, plate: plate || u.plate, status, updatedAt: Date.now() }
+            ? {
+                ...u,
+                driverName: driverName || u.driverName,
+                driverPhone: driverPhone || u.driverPhone,
+                plate: plate || u.plate,
+                status: u.activeOrderId ? ('busy' as UnitStatus) : requestedStatus,
+                availableSince:
+                  !u.activeOrderId && requestedStatus === 'available'
+                    ? u.availableSince || Date.now()
+                    : u.availableSince,
+                updatedAt: Date.now(),
+              }
             : u
         );
         return { ...prev, units };
@@ -592,33 +824,61 @@ export function useDispatchSync() {
 
       if (isSupabaseConfigured) {
         try {
-          await supabase.from('gas_units').upsert(
-            {
+          const { data: dbUnit } = await supabase
+            .from('gas_units')
+            .select('unit_number, active_order_id, status')
+            .eq('unit_number', unitNumber)
+            .maybeSingle();
+
+          if (dbUnit) {
+            const safeStatus: UnitStatus = dbUnit.active_order_id ? 'busy' : requestedStatus;
+            await supabase
+              .from('gas_units')
+              .update({
+                driver_name: driverName,
+                driver_phone: driverPhone,
+                ...(plate ? { plate } : {}),
+                status: safeStatus,
+                ...(safeStatus === 'available' ? { available_since: nowIso } : {}),
+                updated_at: nowIso,
+              })
+              .eq('unit_number', unitNumber);
+          } else {
+            await supabase.from('gas_units').insert({
               unit_number: unitNumber,
               id: `unit-${unitNumber}`,
               type,
               driver_name: driverName,
               driver_phone: driverPhone,
               plate: plate || `GAS-${unitNumber}`,
-              status,
-              available_since: status === 'available' ? nowIso : null,
+              capacity_description:
+                type === 'pipa'
+                  ? 'Pipa Estacionario'
+                  : type === 'mixto'
+                  ? 'Unidad Mixta'
+                  : 'Camioneta Cilindros',
+              status: effectiveStatus,
+              available_since: effectiveStatus === 'available' ? nowIso : null,
               updated_at: nowIso,
-            },
-            { onConflict: 'unit_number' }
-          );
+            });
+          }
+          supabaseActiveRef.current = true;
+          return;
         } catch {
-          // ignore
+          // fallback below
         }
       }
 
-      try {
-        await fetch(`/api/units/${unitNumber}/session`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ driverName, driverPhone, status, plate, type }),
-        });
-      } catch {
-        // local state already updated
+      if (!supabaseActiveRef.current) {
+        try {
+          await fetch(`/api/units/${unitNumber}/session`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ driverName, driverPhone, status: effectiveStatus, plate, type }),
+          });
+        } catch {
+          // local state already updated
+        }
       }
     },
     [commitState]
@@ -638,28 +898,43 @@ export function useDispatchSync() {
 
       if (isSupabaseConfigured) {
         try {
-          await supabase
-            .from('gas_units')
-            .update({
-              driver_name: name,
-              driver_phone: phone,
-              ...(plate ? { plate } : {}),
-              updated_at: new Date().toISOString(),
-            })
-            .eq('unit_number', unitNumber);
+          await Promise.all([
+            supabase
+              .from('gas_units')
+              .update({
+                driver_name: name,
+                driver_phone: phone,
+                ...(plate ? { plate } : {}),
+                updated_at: new Date().toISOString(),
+              })
+              .eq('unit_number', unitNumber),
+            supabase
+              .from('driver_accounts')
+              .update({
+                full_name: name,
+                phone,
+                ...(plate ? { plate } : {}),
+                updated_at: new Date().toISOString(),
+              })
+              .eq('unit_number', unitNumber)
+              .eq('role', 'driver'),
+          ]);
+          return;
         } catch {
-          // ignore
+          // fallback below
         }
       }
 
-      try {
-        await fetch(`/api/units/${unitNumber}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ driverName: name, driverPhone: phone, plate }),
-        });
-      } catch {
-        // ignore
+      if (!supabaseActiveRef.current) {
+        try {
+          await fetch(`/api/units/${unitNumber}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ driverName: name, driverPhone: phone, plate }),
+          });
+        } catch {
+          // ignore
+        }
       }
     },
     [commitState]
@@ -693,25 +968,28 @@ export function useDispatchSync() {
               updated_at: nowIso,
             })
             .eq('unit_number', unitNumber);
+          return;
         } catch {
-          // ignore
+          // fallback below
         }
       }
 
-      try {
-        await fetch(`/api/units/${unitNumber}/status`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ status }),
-        });
-      } catch {
-        // ignore
+      if (!supabaseActiveRef.current) {
+        try {
+          await fetch(`/api/units/${unitNumber}/status`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status }),
+          });
+        } catch {
+          // ignore
+        }
       }
     },
     [commitState]
   );
 
-  // Send driver GPS location
+  // Send driver GPS location (throttled to protect DB quota and mobile battery)
   const sendDriverLocation = useCallback(
     async (
       unitNumber: number,
@@ -720,32 +998,32 @@ export function useDispatchSync() {
       heading?: number | null,
       accuracy?: number | null
     ) => {
+      const now = Date.now();
       const location = {
         lat,
         lng,
         heading: heading ?? null,
         accuracy: accuracy ?? null,
-        updatedAt: Date.now(),
+        updatedAt: now,
       };
 
       commitState((prev) => {
         const units = prev.units.map((u) =>
-          u.unitNumber === unitNumber ? { ...u, location, updatedAt: Date.now() } : u
+          u.unitNumber === unitNumber ? { ...u, location, updatedAt: now } : u
         );
         return { ...prev, units };
       });
 
-      if (socketRef.current?.readyState === WebSocket.OPEN) {
-        socketRef.current.send(
-          JSON.stringify({
-            type: 'location_update',
-            unitNumber,
-            location,
-          })
-        );
-      }
+      const lastWrite = lastGpsWriteRef.current;
+      const shouldPersist =
+        !lastWrite ||
+        now - lastWrite.ts >= 6000 ||
+        approxMeters(lastWrite.lat, lastWrite.lng, lat, lng) >= 25;
 
-      if (isSupabaseConfigured) {
+      if (!shouldPersist) return;
+      lastGpsWriteRef.current = { ts: now, lat, lng };
+
+      if (isSupabaseConfigured && supabaseActiveRef.current) {
         try {
           await supabase
             .from('gas_units')
@@ -754,22 +1032,34 @@ export function useDispatchSync() {
               lng,
               heading: heading ?? null,
               accuracy: accuracy ?? null,
-              updated_at: new Date().toISOString(),
+              updated_at: new Date(now).toISOString(),
             })
             .eq('unit_number', unitNumber);
+          return;
         } catch {
           // ignore
         }
       }
 
-      try {
-        await fetch(`/api/units/${unitNumber}/location`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ lat, lng, heading, accuracy }),
-        });
-      } catch {
-        // ignore
+      if (!supabaseActiveRef.current) {
+        if (socketRef.current?.readyState === WebSocket.OPEN) {
+          socketRef.current.send(
+            JSON.stringify({
+              type: 'location_update',
+              unitNumber,
+              location,
+            })
+          );
+        }
+        try {
+          await fetch(`/api/units/${unitNumber}/location`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ lat, lng, heading, accuracy }),
+          });
+        } catch {
+          // ignore
+        }
       }
     },
     [commitState]
@@ -793,10 +1083,13 @@ export function useDispatchSync() {
       const deliveryLocation =
         orderData.deliveryLocation || orderData.destination || orderData.origin!;
 
+      const pricePerLiter = stateRef.current.settings.pricePerLiter;
       const estimatedLiters =
         orderData.serviceType === 'estacionario'
           ? orderData.orderMode === 'amount' && orderData.requestedAmount
-            ? Math.round((orderData.requestedAmount / state.settings.pricePerLiter) * 10) / 10
+            ? Math.round((orderData.requestedAmount / pricePerLiter) * 10) / 10
+            : orderData.orderMode === 'full_tank'
+            ? undefined
             : orderData.requestedLiters || 50
           : undefined;
 
@@ -835,26 +1128,28 @@ export function useDispatchSync() {
         cancelledAt: null,
       };
 
+      markLocalMutation(`${newOrder.id}:pending`);
+
       commitState((prev) => ({
         ...prev,
-        orders: [newOrder, ...prev.orders],
-        rides: [newOrder, ...prev.orders],
+        orders: [newOrder, ...prev.orders.filter((o) => o.id !== newOrder.id)],
+        rides: [newOrder, ...prev.orders.filter((o) => o.id !== newOrder.id)],
       }));
 
       triggerNotification(
-        '🔥 Nuevo Pedido de Gas Solicitado',
-        `Pedido de ${newOrder.customerName} (${
+        '🔥 Pedido de Gas Enviado',
+        `Tu solicitud (${
           newOrder.serviceType === 'estacionario'
             ? 'Pipa Estacionario'
-            : `Cilindro ${newOrder.cylinderType}`
-        }) registrado.`,
+            : `${newOrder.cylinderQuantity || 1}x Cilindro ${newOrder.cylinderType || '30kg'}`
+        }) ya está buscando unidad cercana.`,
         'driver_assigned',
-        'all'
+        'customer'
       );
 
       if (isSupabaseConfigured) {
         try {
-          await supabase.from('gas_orders').insert({
+          const { error } = await supabase.from('gas_orders').insert({
             id: newOrder.id,
             customer_id: newOrder.customerId,
             customer_name: newOrder.customerName,
@@ -880,36 +1175,80 @@ export function useDispatchSync() {
             status: newOrder.status,
             created_at: new Date(newOrder.createdAt).toISOString(),
           });
+          if (!error) {
+            supabaseActiveRef.current = true;
+            return newOrder;
+          }
         } catch {
-          // ignore
+          // fallback below
         }
       }
 
-      try {
-        const res = await fetch('/api/orders', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(newOrder),
-        });
-        if (res.ok) {
-          const body = await res.json();
-          if (body.order) {
-            return body.order as GasOrder;
+      if (!supabaseActiveRef.current) {
+        try {
+          const res = await fetch('/api/orders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(newOrder),
+          });
+          if (res.ok) {
+            const body = await res.json();
+            if (body.order) return body.order as GasOrder;
           }
+        } catch {
+          // local state saved
         }
-      } catch {
-        // local state saved
       }
 
       return newOrder;
     },
-    [commitState, state.settings.pricePerLiter, triggerNotification]
+    [commitState, markLocalMutation, triggerNotification]
   );
 
-  // Driver accepts order
+  // Driver accepts order (with concurrency guard so two drivers cannot take the same order)
   const acceptOrder = useCallback(
     async (orderId: string, unitNumber: number, driverName: string, driverPhone: string) => {
+      const existingOrder = stateRef.current.orders.find((o) => o.id === orderId);
+      if (existingOrder && existingOrder.status !== 'pending') {
+        throw new Error('Este pedido ya fue tomado por otra unidad o cancelado.');
+      }
+
       const nowIso = new Date().toISOString();
+      markLocalMutation(`${orderId}:en_route`);
+
+      if (isSupabaseConfigured && supabaseActiveRef.current) {
+        const { data: claimedOrder, error } = await supabase
+          .from('gas_orders')
+          .update({
+            status: 'en_route',
+            assigned_unit_number: unitNumber,
+            driver_name: driverName,
+            driver_phone: driverPhone,
+            assigned_at: nowIso,
+          })
+          .eq('id', orderId)
+          .eq('status', 'pending')
+          .select('*')
+          .maybeSingle();
+
+        if (error) {
+          throw new Error('No se pudo aceptar el pedido. Intenta de nuevo.');
+        }
+        if (!claimedOrder) {
+          void fetchState();
+          throw new Error('Este pedido ya fue tomado por otra unidad o cancelado.');
+        }
+
+        await supabase
+          .from('gas_units')
+          .update({
+            status: 'busy',
+            active_order_id: orderId,
+            updated_at: nowIso,
+          })
+          .eq('unit_number', unitNumber);
+      }
+
       commitState((prev) => {
         const orders = prev.orders.map((o) =>
           o.id === orderId
@@ -932,56 +1271,34 @@ export function useDispatchSync() {
       });
 
       triggerNotification(
-        '🚛 ¡Unidad de Gas en Camino!',
-        `La unidad #${unitNumber} (${driverName}) va en camino a tu domicilio.`,
+        '🚛 Servicio Aceptado',
+        `Has tomado el pedido #${orderId.slice(-6)}. Dirígete al domicilio del cliente.`,
         'driver_assigned',
-        'customer'
+        'driver'
       );
 
-      if (isSupabaseConfigured) {
-        try {
-          await Promise.all([
-            supabase
-              .from('gas_orders')
-              .update({
-                status: 'en_route',
-                assigned_unit_number: unitNumber,
-                driver_name: driverName,
-                driver_phone: driverPhone,
-                assigned_at: nowIso,
-              })
-              .eq('id', orderId),
-            supabase
-              .from('gas_units')
-              .update({
-                status: 'busy',
-                active_order_id: orderId,
-                updated_at: nowIso,
-              })
-              .eq('unit_number', unitNumber),
-          ]);
-        } catch {
-          // ignore
-        }
-      }
-
-      try {
-        await fetch(`/api/orders/${orderId}/accept`, {
+      if (!supabaseActiveRef.current) {
+        const res = await fetch(`/api/orders/${orderId}/accept`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ unitNumber, driverName, driverPhone }),
         });
-      } catch {
-        // ignore
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          void fetchState();
+          throw new Error(body.error || 'No se pudo aceptar el pedido.');
+        }
       }
     },
-    [commitState, triggerNotification]
+    [commitState, fetchState, markLocalMutation, triggerNotification]
   );
 
   // Driver marks arrived
   const markArrived = useCallback(
     async (orderId: string) => {
       const nowIso = new Date().toISOString();
+      markLocalMutation(`${orderId}:arrived`);
+
       commitState((prev) => {
         const orders = prev.orders.map((o) =>
           o.id === orderId ? { ...o, status: 'arrived' as OrderStatus, arrivedAt: Date.now() } : o
@@ -989,37 +1306,35 @@ export function useDispatchSync() {
         return { ...prev, orders, rides: orders };
       });
 
-      triggerNotification(
-        '📍 ¡La unidad de gas está afuera!',
-        'El repartidor ha llegado a tu domicilio. Por favor acércate a la puerta.',
-        'driver_arrived',
-        'customer'
-      );
-
-      if (isSupabaseConfigured) {
+      if (isSupabaseConfigured && supabaseActiveRef.current) {
         try {
           await supabase
             .from('gas_orders')
             .update({ status: 'arrived', arrived_at: nowIso })
             .eq('id', orderId);
+          return;
         } catch {
           // ignore
         }
       }
 
-      try {
-        await fetch(`/api/orders/${orderId}/arrive`, { method: 'POST' });
-      } catch {
-        // ignore
+      if (!supabaseActiveRef.current) {
+        try {
+          await fetch(`/api/orders/${orderId}/arrive`, { method: 'POST' });
+        } catch {
+          // ignore
+        }
       }
     },
-    [commitState, triggerNotification]
+    [commitState, markLocalMutation]
   );
 
   // Driver marks supplying gas
   const markSupplying = useCallback(
     async (orderId: string) => {
       const nowIso = new Date().toISOString();
+      markLocalMutation(`${orderId}:supplying`);
+
       commitState((prev) => {
         const orders = prev.orders.map((o) =>
           o.id === orderId ? { ...o, status: 'supplying' as OrderStatus, supplyingAt: Date.now() } : o
@@ -1027,56 +1342,53 @@ export function useDispatchSync() {
         return { ...prev, orders, rides: orders };
       });
 
-      triggerNotification(
-        '⛽ Suministrando Gas',
-        'El llenado de tanque o entrega de cilindro está en proceso.',
-        'general',
-        'customer'
-      );
-
-      if (isSupabaseConfigured) {
+      if (isSupabaseConfigured && supabaseActiveRef.current) {
         try {
           await supabase
             .from('gas_orders')
             .update({ status: 'supplying', supplying_at: nowIso })
             .eq('id', orderId);
+          return;
         } catch {
           // ignore
         }
       }
 
-      try {
-        await fetch(`/api/orders/${orderId}/supply`, { method: 'POST' });
-      } catch {
-        // ignore
+      if (!supabaseActiveRef.current) {
+        try {
+          await fetch(`/api/orders/${orderId}/supply`, { method: 'POST' });
+        } catch {
+          // ignore
+        }
       }
     },
-    [commitState, triggerNotification]
+    [commitState, markLocalMutation]
   );
 
-  // Driver completes order with real liters and amount
+  // Driver completes order with real liters and final amount (reads assignedUnit synchronously!)
   const completeOrder = useCallback(
     async (orderId: string, suppliedLiters?: number, finalTotal?: number) => {
       const nowIso = new Date().toISOString();
-      let assignedUnit: number | null = null;
+      const existingOrder = stateRef.current.orders.find((o) => o.id === orderId);
+      const assignedUnit = existingOrder?.assignedUnitNumber ?? null;
+
+      markLocalMutation(`${orderId}:completed`);
 
       commitState((prev) => {
-        const orders = prev.orders.map((o) => {
-          if (o.id === orderId) {
-            assignedUnit = o.assignedUnitNumber;
-            return {
-              ...o,
-              status: 'completed' as OrderStatus,
-              suppliedLiters: suppliedLiters ?? o.suppliedLiters,
-              finalTotal: finalTotal ?? o.finalTotal,
-              completedAt: Date.now(),
-            };
-          }
-          return o;
-        });
+        const orders = prev.orders.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                status: 'completed' as OrderStatus,
+                suppliedLiters: suppliedLiters ?? o.suppliedLiters,
+                finalTotal: finalTotal ?? o.finalTotal,
+                completedAt: Date.now(),
+              }
+            : o
+        );
 
         const units = prev.units.map((u) =>
-          u.unitNumber === assignedUnit
+          assignedUnit !== null && u.unitNumber === assignedUnit
             ? { ...u, status: 'available' as UnitStatus, activeOrderId: null, updatedAt: Date.now() }
             : u
         );
@@ -1085,15 +1397,13 @@ export function useDispatchSync() {
       });
 
       triggerNotification(
-        '✅ ¡Servicio de Gas Completado!',
-        `Se ha concluido el suministro${
-          finalTotal ? ` por $${finalTotal} MXN` : ''
-        }. ¡Gracias por su preferencia!`,
+        '✅ Servicio Completado',
+        `Cobro registrado${finalTotal ? ` por $${finalTotal} MXN` : ''}. Tu unidad está disponible nuevamente.`,
         'trip_completed',
-        'customer'
+        'driver'
       );
 
-      if (isSupabaseConfigured) {
+      if (isSupabaseConfigured && supabaseActiveRef.current) {
         try {
           const ops: PromiseLike<unknown>[] = [
             supabase
@@ -1113,47 +1423,136 @@ export function useDispatchSync() {
                 .update({
                   status: 'available',
                   active_order_id: null,
+                  available_since: nowIso,
                   updated_at: nowIso,
                 })
                 .eq('unit_number', assignedUnit)
             );
           }
           await Promise.all(ops);
+          return;
         } catch {
           // ignore
         }
       }
 
-      try {
-        await fetch(`/api/orders/${orderId}/complete`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ suppliedLiters, finalTotal }),
-        });
-      } catch {
-        // ignore
+      if (!supabaseActiveRef.current) {
+        try {
+          await fetch(`/api/orders/${orderId}/complete`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ suppliedLiters, finalTotal }),
+          });
+        } catch {
+          // ignore
+        }
       }
     },
-    [commitState, triggerNotification]
+    [commitState, markLocalMutation, triggerNotification]
   );
 
-  // Customer or driver cancels order
+  // Driver or Admin releases an assigned order back to pending so another unit can take it
+  const releaseOrder = useCallback(
+    async (orderId: string) => {
+      const nowIso = new Date().toISOString();
+      const existingOrder = stateRef.current.orders.find((o) => o.id === orderId);
+      const assignedUnit = existingOrder?.assignedUnitNumber ?? null;
+
+      markLocalMutation(`${orderId}:pending`);
+
+      commitState((prev) => {
+        const orders = prev.orders.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                status: 'pending' as OrderStatus,
+                assignedUnitNumber: null,
+                driverName: null,
+                driverPhone: null,
+                assignedAt: null,
+                arrivedAt: null,
+                supplyingAt: null,
+              }
+            : o
+        );
+        const units = prev.units.map((u) =>
+          assignedUnit !== null && u.unitNumber === assignedUnit
+            ? { ...u, status: 'available' as UnitStatus, activeOrderId: null, updatedAt: Date.now() }
+            : u
+        );
+        return { ...prev, orders, rides: orders, units };
+      });
+
+      triggerNotification(
+        '🔄 Pedido Liberado',
+        `El pedido #${orderId.slice(-6)} volvió a la cola para que otra unidad lo atienda.`,
+        'general',
+        'driver'
+      );
+
+      if (isSupabaseConfigured && supabaseActiveRef.current) {
+        try {
+          const ops: PromiseLike<unknown>[] = [
+            supabase
+              .from('gas_orders')
+              .update({
+                status: 'pending',
+                assigned_unit_number: null,
+                driver_name: null,
+                driver_phone: null,
+                assigned_at: null,
+                arrived_at: null,
+                supplying_at: null,
+              })
+              .eq('id', orderId),
+          ];
+          if (assignedUnit !== null) {
+            ops.push(
+              supabase
+                .from('gas_units')
+                .update({
+                  status: 'available',
+                  active_order_id: null,
+                  available_since: nowIso,
+                  updated_at: nowIso,
+                })
+                .eq('unit_number', assignedUnit)
+            );
+          }
+          await Promise.all(ops);
+          return;
+        } catch {
+          // ignore
+        }
+      }
+
+      if (!supabaseActiveRef.current) {
+        try {
+          await fetch(`/api/orders/${orderId}/release`, { method: 'POST' });
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [commitState, markLocalMutation, triggerNotification]
+  );
+
+  // Customer, Driver, or Admin cancels order (reads assignedUnit synchronously!)
   const cancelOrder = useCallback(
     async (orderId: string) => {
       const nowIso = new Date().toISOString();
-      let assignedUnit: number | null = null;
+      const existingOrder = stateRef.current.orders.find((o) => o.id === orderId);
+      const assignedUnit = existingOrder?.assignedUnitNumber ?? null;
+
+      markLocalMutation(`${orderId}:cancelled`);
 
       commitState((prev) => {
-        const orders = prev.orders.map((o) => {
-          if (o.id === orderId) {
-            assignedUnit = o.assignedUnitNumber;
-            return { ...o, status: 'cancelled' as OrderStatus, cancelledAt: Date.now() };
-          }
-          return o;
-        });
+        const orders = prev.orders.map((o) =>
+          o.id === orderId ? { ...o, status: 'cancelled' as OrderStatus, cancelledAt: Date.now() } : o
+        );
 
         const units = prev.units.map((u) =>
-          u.unitNumber === assignedUnit
+          assignedUnit !== null && u.unitNumber === assignedUnit
             ? { ...u, status: 'available' as UnitStatus, activeOrderId: null, updatedAt: Date.now() }
             : u
         );
@@ -1163,12 +1562,12 @@ export function useDispatchSync() {
 
       triggerNotification(
         '❌ Pedido Cancelado',
-        'El pedido de gas ha sido cancelado.',
+        `El pedido #${orderId.slice(-6)} ha sido cancelado.`,
         'trip_cancelled',
         'all'
       );
 
-      if (isSupabaseConfigured) {
+      if (isSupabaseConfigured && supabaseActiveRef.current) {
         try {
           const ops: PromiseLike<unknown>[] = [
             supabase
@@ -1183,33 +1582,36 @@ export function useDispatchSync() {
                 .update({
                   status: 'available',
                   active_order_id: null,
+                  available_since: nowIso,
                   updated_at: nowIso,
                 })
                 .eq('unit_number', assignedUnit)
             );
           }
           await Promise.all(ops);
+          return;
         } catch {
           // ignore
         }
       }
 
-      try {
-        await fetch(`/api/orders/${orderId}/cancel`, { method: 'POST' });
-      } catch {
-        // ignore
+      if (!supabaseActiveRef.current) {
+        try {
+          await fetch(`/api/orders/${orderId}/cancel`, { method: 'POST' });
+        } catch {
+          // ignore
+        }
       }
     },
-    [commitState, triggerNotification]
+    [commitState, markLocalMutation, triggerNotification]
   );
 
   // --- ADMIN SETTINGS & FLEET ---
 
-  // Admin updates weekly gas prices and centralized WhatsApp settings
   const updateGasSettings = useCallback(
     async (newSettings: Partial<GasPricingSettings>) => {
       const updated: GasPricingSettings = {
-        ...state.settings,
+        ...stateRef.current.settings,
         ...newSettings,
         updatedAt: Date.now(),
       };
@@ -1241,19 +1643,22 @@ export function useDispatchSync() {
             },
             { onConflict: 'id' }
           );
+          supabaseActiveRef.current = true;
         } catch {
           // ignore
         }
       }
 
-      try {
-        await fetch('/api/settings', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updated),
-        });
-      } catch {
-        // ignore
+      if (!supabaseActiveRef.current) {
+        try {
+          await fetch('/api/settings', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(updated),
+          });
+        } catch {
+          // ignore
+        }
       }
 
       triggerNotification(
@@ -1265,10 +1670,10 @@ export function useDispatchSync() {
 
       return updated;
     },
-    [state.settings, commitState, triggerNotification]
+    [commitState, triggerNotification]
   );
 
-  // Admin adds a new unit to the fleet
+  // Admin adds a new unit to the fleet + creates its driver_accounts credentials in Supabase
   const addFleetUnit = useCallback(
     async (unitData: {
       unitNumber: number;
@@ -1277,6 +1682,8 @@ export function useDispatchSync() {
       driverPhone: string;
       plate: string;
       capacityDescription?: string;
+      username?: string;
+      password?: string;
     }) => {
       const now = Date.now();
       const nowIso = new Date(now).toISOString();
@@ -1289,7 +1696,11 @@ export function useDispatchSync() {
         plate: unitData.plate,
         capacityDescription:
           unitData.capacityDescription ||
-          (unitData.type === 'pipa' ? 'Pipa Estacionario' : 'Camioneta Cilindros'),
+          (unitData.type === 'pipa'
+            ? 'Pipa Estacionario'
+            : unitData.type === 'mixto'
+            ? 'Unidad Mixta'
+            : 'Camioneta Cilindros'),
         status: 'available',
         location: { lat: 27.6784, lng: -105.1714, updatedAt: now },
         activeOrderId: null,
@@ -1323,19 +1734,44 @@ export function useDispatchSync() {
             },
             { onConflict: 'unit_number' }
           );
+
+          const accountUsername = (unitData.username || `gas-${newUnit.unitNumber}`)
+            .trim()
+            .toLowerCase();
+          const accountPassword = (unitData.password || 'Chevropar#1970').trim();
+
+          await supabase.from('driver_accounts').upsert(
+            {
+              username: accountUsername,
+              password: accountPassword,
+              unit_number: newUnit.unitNumber,
+              type: newUnit.type,
+              full_name: newUnit.driverName,
+              phone: newUnit.driverPhone,
+              plate: newUnit.plate,
+              role: 'driver',
+              updated_at: nowIso,
+            },
+            { onConflict: 'username' }
+          );
+
+          supabaseActiveRef.current = true;
+          return newUnit;
         } catch {
-          // ignore
+          // fallback below
         }
       }
 
-      try {
-        await fetch('/api/units', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(unitData),
-        });
-      } catch {
-        // ignore
+      if (!supabaseActiveRef.current) {
+        try {
+          await fetch('/api/units', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(unitData),
+          });
+        } catch {
+          // ignore
+        }
       }
 
       return newUnit;
@@ -1343,52 +1779,75 @@ export function useDispatchSync() {
     [commitState]
   );
 
-  // Admin edits a fleet unit
+  // Admin edits a fleet unit + syncs driver_accounts metadata (and optional new password)
   const editFleetUnit = useCallback(
-    async (unitNumber: number, data: Partial<GasUnit>) => {
+    async (unitNumber: number, data: Partial<GasUnit> & { newPassword?: string }) => {
+      const nowIso = new Date().toISOString();
+      const { newPassword, ...unitPatch } = data;
+
       commitState((prev) => {
         const units = prev.units.map((u) =>
-          u.unitNumber === unitNumber ? { ...u, ...data, updatedAt: Date.now() } : u
+          u.unitNumber === unitNumber ? { ...u, ...unitPatch, updatedAt: Date.now() } : u
         );
         return { ...prev, units };
       });
 
       if (isSupabaseConfigured) {
         try {
-          const patch: Record<string, unknown> = {
-            updated_at: new Date().toISOString(),
-          };
-          if (data.driverName !== undefined) patch.driver_name = data.driverName;
-          if (data.driverPhone !== undefined) patch.driver_phone = data.driverPhone;
-          if (data.plate !== undefined) patch.plate = data.plate;
-          if (data.type !== undefined) patch.type = data.type;
-          if (data.capacityDescription !== undefined) {
-            patch.capacity_description = data.capacityDescription;
+          const patch: Record<string, unknown> = { updated_at: nowIso };
+          if (unitPatch.driverName !== undefined) patch.driver_name = unitPatch.driverName;
+          if (unitPatch.driverPhone !== undefined) patch.driver_phone = unitPatch.driverPhone;
+          if (unitPatch.plate !== undefined) patch.plate = unitPatch.plate;
+          if (unitPatch.type !== undefined) patch.type = unitPatch.type;
+          if (unitPatch.capacityDescription !== undefined) {
+            patch.capacity_description = unitPatch.capacityDescription;
           }
-          if (data.status !== undefined) patch.status = data.status;
+          if (unitPatch.status !== undefined) patch.status = unitPatch.status;
 
-          await supabase.from('gas_units').update(patch).eq('unit_number', unitNumber);
+          const accountPatch: Record<string, unknown> = { updated_at: nowIso };
+          if (unitPatch.driverName !== undefined) accountPatch.full_name = unitPatch.driverName;
+          if (unitPatch.driverPhone !== undefined) accountPatch.phone = unitPatch.driverPhone;
+          if (unitPatch.plate !== undefined) accountPatch.plate = unitPatch.plate;
+          if (unitPatch.type !== undefined) accountPatch.type = unitPatch.type;
+          if (newPassword && newPassword.trim()) accountPatch.password = newPassword.trim();
+
+          await Promise.all([
+            supabase.from('gas_units').update(patch).eq('unit_number', unitNumber),
+            supabase
+              .from('driver_accounts')
+              .update(accountPatch)
+              .eq('unit_number', unitNumber)
+              .eq('role', 'driver'),
+          ]);
+          return;
         } catch {
-          // ignore
+          // fallback below
         }
       }
 
-      try {
-        await fetch(`/api/units/${unitNumber}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
-        });
-      } catch {
-        // ignore
+      if (!supabaseActiveRef.current) {
+        try {
+          await fetch(`/api/units/${unitNumber}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(unitPatch),
+          });
+        } catch {
+          // ignore
+        }
       }
     },
     [commitState]
   );
 
-  // Admin deletes a fleet unit
+  // Admin deletes a fleet unit (prevents deleting units with an active order)
   const deleteFleetUnit = useCallback(
     async (unitNumber: number) => {
+      const targetUnit = stateRef.current.units.find((u) => u.unitNumber === unitNumber);
+      if (targetUnit?.activeOrderId) {
+        throw new Error('No puedes eliminar una unidad con un pedido activo en curso.');
+      }
+
       commitState((prev) => ({
         ...prev,
         units: prev.units.filter((u) => u.unitNumber !== unitNumber),
@@ -1397,17 +1856,18 @@ export function useDispatchSync() {
       if (isSupabaseConfigured) {
         try {
           await supabase.from('gas_units').delete().eq('unit_number', unitNumber);
+          return;
         } catch {
-          // ignore
+          // fallback below
         }
       }
 
-      try {
-        await fetch(`/api/units/${unitNumber}`, {
-          method: 'DELETE',
-        });
-      } catch {
-        // ignore
+      if (!supabaseActiveRef.current) {
+        const res = await fetch(`/api/units/${unitNumber}`, { method: 'DELETE' });
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.error || 'No se pudo eliminar la unidad.');
+        }
       }
     },
     [commitState]
@@ -1434,6 +1894,7 @@ export function useDispatchSync() {
     markArrived,
     markSupplying,
     completeOrder,
+    releaseOrder,
     cancelOrder,
 
     // Fleet & Price Administration
@@ -1442,7 +1903,7 @@ export function useDispatchSync() {
     editFleetUnit,
     deleteFleetUnit,
 
-    // Compatibility aliases with previous code
+    // Compatibility aliases
     createRide: createOrder,
     acceptRide: acceptOrder,
     updateRideStatus: async (

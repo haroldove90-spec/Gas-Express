@@ -22,11 +22,11 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Taxis Unidos',
-          short_name: 'TaxisUnidos',
+          name: 'Gas Express - Pedidos de Gas',
+          short_name: 'GasExpress',
           description:
-            'Plataforma de solicitud y rastreo de taxis en tiempo real para pasajeros y choferes de Grupo Taxis Unidos.',
-          theme_color: '#EB2026',
+            'Aplicación de solicitud de gas LP a domicilio (pipas estacionarias y cilindros portátiles) con precios oficiales y rastreo en tiempo real.',
+          theme_color: '#2563EB',
           background_color: '#FFFFFF',
           display: 'standalone',
           orientation: 'any',

@@ -85,6 +85,7 @@ export const RoleSelectorScreen: React.FC<RoleSelectorScreenProps> = ({
         name: res.defaultName || `Chofer Unidad ${res.unitNumber}`,
         phone: res.phone || '5216567926915',
         plate: res.plate || `GAS-${res.unitNumber}`,
+        role: res.role || 'driver',
       };
 
       await onEnterDriver(profile);
@@ -271,7 +272,7 @@ export const RoleSelectorScreen: React.FC<RoleSelectorScreenProps> = ({
                     autoCapitalize="none"
                     value={dUsername}
                     onChange={(e) => setDUsername(e.target.value)}
-                    placeholder="Ej. gas-1, gas-2, admin, haroldo90..."
+                    placeholder="Usuario asignado"
                     maxLength={40}
                     className="w-full min-h-[48px] px-4 rounded-xl border border-neutral-300 bg-white text-neutral-900 text-base font-mono focus:outline-none focus:border-blue-600"
                     autoFocus
@@ -326,10 +327,7 @@ export const RoleSelectorScreen: React.FC<RoleSelectorScreenProps> = ({
             </button>
 
             <p className="text-[11px] text-neutral-500 text-center">
-              Usuarios de prueba: <span className="font-mono font-semibold text-black">gas-1</span>,{' '}
-              <span className="font-mono font-semibold text-black">gas-2</span>,{' '}
-              <span className="font-mono font-semibold text-black">admin</span> o{' '}
-              <span className="font-mono font-semibold text-black">haroldo90</span>
+              Acceso exclusivo para operadores y administradores autorizados.
             </p>
           </form>
         </div>

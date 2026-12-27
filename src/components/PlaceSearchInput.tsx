@@ -100,7 +100,7 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
               type="button"
               onClick={onUseCurrentLocation}
               disabled={locating || disabled}
-              className="inline-flex items-center gap-1 text-xs font-semibold text-[#EB2026] hover:text-[#C8191E] disabled:opacity-50 py-1 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-blue-600 hover:text-blue-700 disabled:opacity-50 py-1 cursor-pointer whitespace-nowrap"
             >
               {locating ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -116,7 +116,7 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
               onClick={onPickOnMap}
               disabled={disabled}
               className={`inline-flex items-center gap-1 text-xs font-semibold py-1 cursor-pointer whitespace-nowrap ${
-                isPickingOnMap ? 'text-[#EB2026] underline' : 'text-neutral-600 hover:text-black'
+                isPickingOnMap ? 'text-blue-600 underline' : 'text-neutral-600 hover:text-black'
               }`}
             >
               <MapPin className="w-3.5 h-3.5" />
@@ -130,7 +130,7 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
         <span
           aria-hidden="true"
           className={`absolute left-3.5 w-2.5 h-2.5 shrink-0 ${
-            dotColor === 'red' ? 'bg-[#EB2026] rounded-xs' : 'bg-black rounded-full'
+            dotColor === 'red' ? 'bg-blue-600 rounded-xs' : 'bg-blue-600 rounded-full'
           }`}
         />
         <input
@@ -154,7 +154,7 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
           }}
           placeholder={placeholder}
           autoComplete="off"
-          className="w-full min-h-[48px] pl-9 pr-10 rounded-xl bg-neutral-100 border border-transparent focus:bg-white focus:border-black text-sm sm:text-base text-black placeholder:text-neutral-500 transition-colors focus:outline-none disabled:opacity-60"
+          className="w-full min-h-[48px] pl-9 pr-10 rounded-xl bg-neutral-100 border border-transparent focus:bg-white focus:border-blue-600 text-sm sm:text-base text-black placeholder:text-neutral-500 transition-colors focus:outline-none disabled:opacity-60"
         />
 
         {value && !disabled && (
@@ -177,7 +177,7 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
         <div className="absolute left-0 right-0 top-full mt-1.5 z-30 rounded-xl bg-white border border-neutral-200 shadow-xl overflow-hidden">
           {(isLoading || selecting) && (
             <div className="flex items-center gap-2 px-4 py-3 text-xs text-neutral-500">
-              <Loader2 className="w-4 h-4 animate-spin text-[#EB2026]" />
+              <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
               <span>{selecting ? 'Obteniendo ubicación...' : 'Buscando direcciones...'}</span>
             </div>
           )}
@@ -189,7 +189,7 @@ export const PlaceSearchInput: React.FC<PlaceSearchInputProps> = ({
                 type="button"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={retry}
-                className="font-semibold text-[#EB2026] hover:underline whitespace-nowrap cursor-pointer"
+                className="font-semibold text-blue-600 hover:underline whitespace-nowrap cursor-pointer"
               >
                 Reintentar
               </button>

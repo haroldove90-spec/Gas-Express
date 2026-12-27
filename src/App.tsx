@@ -4,7 +4,6 @@ import { BrandLogo } from './components/BrandLogo';
 import { DriverWorkspace } from './components/DriverWorkspace';
 import { PassengerWorkspace } from './components/PassengerWorkspace';
 import { RoleSelectorScreen } from './components/RoleSelectorScreen';
-import { AdminFareSettingsView } from './components/AdminFareSettingsView';
 import { useDispatchSync } from './hooks/useDispatchSync';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import type { DriverProfile, CustomerProfile, UserRole } from './types';
@@ -25,6 +24,13 @@ function loadJson<T>(key: string): T | null {
   }
 }
 
+function isDriverAdmin(profile: DriverProfile | null): boolean {
+  if (!profile) return false;
+  if (profile.role === 'admin') return true;
+  const u = (profile.username || '').trim().toLowerCase();
+  return u === 'admin' || u === 'haroldo90';
+}
+
 export default function App() {
   const isOnline = useOnlineStatus();
   const [showSplash, setShowSplash] = useState(() => {
@@ -32,31 +38,50 @@ export default function App() {
     return !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   });
   const [quotaExceeded, setQuotaExceeded] = useState(false);
-  const [showAdminModal, setShowAdminModal] = useState(false);
 
-  const [customerProfile, setCustomerProfile] = useState<CustomerProfile | null>(() =>
-    loadJson<CustomerProfile>(CUSTOMER_STORAGE_KEY) ||
-    loadJson<CustomerProfile>('taxis_unidos_passenger_profile')
+  const [customerProfile, setCustomerProfile] = useState<CustomerProfile | null>(
+    () =>
+      loadJson<CustomerProfile>(CUSTOMER_STORAGE_KEY) ||
+      loadJson<CustomerProfile>('taxis_unidos_passenger_profile')
   );
   const [driverProfile, setDriverProfile] = useState<DriverProfile | null>(() => {
-    const p = loadJson<DriverProfile>(DRIVER_STORAGE_KEY) || loadJson<DriverProfile>('taxis_unidos_driver_profile');
-    if (p && (!p.phone || !p.phone.trim())) {
-      return { ...p, phone: '5216567926915' };
+    const p =
+      loadJson<DriverProfile>(DRIVER_STORAGE_KEY) ||
+      loadJson<DriverProfile>('taxis_unidos_driver_profile');
+    if (p) {
+      return {
+        ...p,
+        phone: p.phone && p.phone.trim() ? p.phone : '5216567926915',
+        role: p.role || (isDriverAdmin(p) ? 'admin' : 'driver'),
+      };
     }
     return p;
   });
   const [activeRole, setActiveRole] = useState<UserRole | null>(() => {
-    const saved = localStorage.getItem(ACTIVE_ROLE_KEY) || localStorage.getItem('taxis_unidos_active_role');
-    if ((saved === 'passenger' || saved === 'customer') && (loadJson(CUSTOMER_STORAGE_KEY) || loadJson('taxis_unidos_passenger_profile'))) {
+    const saved =
+      localStorage.getItem(ACTIVE_ROLE_KEY) || localStorage.getItem('taxis_unidos_active_role');
+    if (
+      (saved === 'passenger' || saved === 'customer') &&
+      (loadJson(CUSTOMER_STORAGE_KEY) || loadJson('taxis_unidos_passenger_profile'))
+    ) {
       return 'customer';
     }
-    if (saved === 'driver' && (loadJson(DRIVER_STORAGE_KEY) || loadJson('taxis_unidos_driver_profile'))) {
+    if (
+      saved === 'driver' &&
+      (loadJson(DRIVER_STORAGE_KEY) || loadJson('taxis_unidos_driver_profile'))
+    ) {
       return 'driver';
     }
     return null;
   });
 
-  const dispatch = useDispatchSync();
+  const dispatch = useDispatchSync({
+    role: activeRole,
+    customerId: customerProfile?.id ?? null,
+    driverUnitNumber: driverProfile?.unitNumber ?? null,
+    driverUnitType: driverProfile?.type ?? null,
+    isAdmin: isDriverAdmin(driverProfile),
+  });
 
   // Splash screen settles cleanly in 900ms
   useEffect(() => {
@@ -72,9 +97,9 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
   }, []);
 
-  // Re-register driver session on mount if restored from localStorage
+  // Re-register driver session safely on mount if restored from localStorage (preserves busy state)
   useEffect(() => {
-    if (activeRole === 'driver' && driverProfile) {
+    if (activeRole === 'driver' && driverProfile && !isDriverAdmin(driverProfile)) {
       void dispatch
         .registerDriverSession(
           driverProfile.unitNumber,
@@ -102,17 +127,23 @@ export default function App() {
   };
 
   const handleEnterDriver = async (profile: DriverProfile) => {
-    await dispatch.registerDriverSession(
-      profile.unitNumber,
-      profile.name,
-      profile.phone,
-      'available',
-      profile.plate,
-      profile.type
-    );
-    localStorage.setItem(DRIVER_STORAGE_KEY, JSON.stringify(profile));
+    const normalizedProfile: DriverProfile = {
+      ...profile,
+      role: profile.role || (isDriverAdmin(profile) ? 'admin' : 'driver'),
+    };
+    if (!isDriverAdmin(normalizedProfile)) {
+      await dispatch.registerDriverSession(
+        normalizedProfile.unitNumber,
+        normalizedProfile.name,
+        normalizedProfile.phone,
+        'available',
+        normalizedProfile.plate,
+        normalizedProfile.type
+      );
+    }
+    localStorage.setItem(DRIVER_STORAGE_KEY, JSON.stringify(normalizedProfile));
     localStorage.setItem(ACTIVE_ROLE_KEY, 'driver');
-    setDriverProfile(profile);
+    setDriverProfile(normalizedProfile);
     setActiveRole('driver');
   };
 
@@ -128,7 +159,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
-    if (activeRole === 'driver' && driverProfile) {
+    if (activeRole === 'driver' && driverProfile && !isDriverAdmin(driverProfile)) {
       const unit = dispatch.state.units.find((u) => u.unitNumber === driverProfile.unitNumber);
       if (unit && !unit.activeOrderId) {
         void dispatch.setUnitStatus(driverProfile.unitNumber, 'offline').catch(() => {});
@@ -200,7 +231,6 @@ export default function App() {
           onPushNotification={dispatch.pushNotification}
           onConfirmPayment={dispatch.confirmRidePayment}
           onLogout={handleLogout}
-          onOpenAdminModal={() => setShowAdminModal(true)}
         />
       ) : activeRole === 'driver' && driverProfile ? (
         <DriverWorkspace
@@ -220,6 +250,8 @@ export default function App() {
           onRejectRide={dispatch.rejectRide}
           onUpdateRideStatus={dispatch.updateRideStatus}
           onCompleteOrder={dispatch.completeOrder}
+          onReleaseOrder={dispatch.releaseOrder}
+          onCancelOrder={dispatch.cancelOrder}
           onAddUnit={dispatch.addFleetUnit}
           onEditUnit={dispatch.editFleetUnit}
           onDeleteUnit={dispatch.deleteFleetUnit}
@@ -233,29 +265,6 @@ export default function App() {
           onEnterPassenger={handleEnterCustomer}
           onEnterDriver={handleEnterDriver}
         />
-      )}
-
-      {/* Global Admin Modal (Can be opened from Customer or anywhere) */}
-      {showAdminModal && (
-        <div
-          onClick={() => setShowAdminModal(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 overflow-y-auto"
-          role="presentation"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-4xl max-h-[90vh] overflow-y-auto my-auto"
-          >
-            <AdminFareSettingsView
-              state={dispatch.state}
-              onSaveSettings={dispatch.updateGasSettings}
-              onAddUnit={dispatch.addFleetUnit}
-              onEditUnit={dispatch.editFleetUnit}
-              onDeleteUnit={dispatch.deleteFleetUnit}
-              onClose={() => setShowAdminModal(false)}
-            />
-          </div>
-        </div>
       )}
     </APIProvider>
   );

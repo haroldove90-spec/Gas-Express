@@ -33,18 +33,28 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
         <button
           type="button"
           onClick={() => void handleClick()}
-          className="w-full flex items-center gap-3 px-3 py-2.5 min-h-[44px] rounded-xl text-sm font-semibold text-black hover:bg-neutral-100 transition-colors cursor-pointer"
-          title="Instalar Taxis Unidos"
+          className="w-full flex items-center gap-3 px-3 py-2.5 min-h-[44px] rounded-xl text-sm font-semibold text-neutral-900 hover:bg-neutral-100 transition-colors cursor-pointer"
+          title="Instalar Gas Express"
         >
-          <Download className="w-5 h-5 text-[#EB2026] shrink-0" />
+          <Download className="w-5 h-5 text-blue-600 shrink-0" />
           {!collapsed && <span className="whitespace-nowrap truncate">Instalar App</span>}
+        </button>
+      ) : variant === 'compact' ? (
+        <button
+          type="button"
+          onClick={() => void handleClick()}
+          className="p-2 rounded-xl text-blue-600 hover:bg-blue-50 transition-colors cursor-pointer"
+          title="Instalar Gas Express en tu celular"
+          aria-label="Instalar App"
+        >
+          <Download className="w-5 h-5" />
         </button>
       ) : (
         <button
           type="button"
           onClick={() => void handleClick()}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[#EB2026] hover:bg-[#C8191E] active:scale-[0.98] text-white px-3 py-2 min-h-[40px] text-xs sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer"
-          title="Instalar Taxis Unidos"
+          className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-[0.98] text-white px-3 py-2 min-h-[38px] text-xs sm:text-sm font-semibold transition-all whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+          title="Instalar Gas Express"
         >
           <Download className="w-4 h-4 shrink-0" />
           <span>Instalar</span>
@@ -53,15 +63,19 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
 
       {showGuide && (
         <div
+          onClick={() => setShowGuide(false)}
           className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/50 backdrop-blur-xs p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby="pwa-install-title"
         >
-          <div className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-white p-6 shadow-2xl border border-neutral-200">
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl bg-white p-6 shadow-2xl border border-neutral-200"
+          >
             <div className="flex items-center justify-between gap-4">
-              <h3 id="pwa-install-title" className="text-lg font-bold text-black">
-                Instalar Taxis Unidos
+              <h3 id="pwa-install-title" className="text-lg font-display font-bold text-neutral-900">
+                Instalar Gas Express
               </h3>
               <button
                 type="button"
@@ -77,7 +91,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
               {isIOS ? (
                 <div className="space-y-3">
                   <div className="flex items-start gap-3">
-                    <Share className="w-5 h-5 text-[#EB2026] shrink-0 mt-0.5" />
+                    <Share className="w-5 h-5 text-blue-600 shrink-0 mt-0.5" />
                     <p>
                       <strong className="text-black">1.</strong> Toca el botón{' '}
                       <strong className="text-black">Compartir</strong> en la barra inferior de
@@ -85,7 +99,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                     </p>
                   </div>
                   <div className="flex items-start gap-3">
-                    <Smartphone className="w-5 h-5 text-black shrink-0 mt-0.5" />
+                    <Smartphone className="w-5 h-5 text-neutral-900 shrink-0 mt-0.5" />
                     <p>
                       <strong className="text-black">2.</strong> Desliza y selecciona{' '}
                       <strong className="text-black">Agregar a inicio</strong>, luego pulsa{' '}
@@ -96,7 +110,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
               ) : (
                 <div className="space-y-3">
                   <div className="flex items-start gap-3">
-                    <Smartphone className="w-5 h-5 text-[#EB2026] shrink-0 mt-0.5" />
+                    <Smartphone className="w-5 h-5 text-blue-600 shrink-0 mt-0.5" />
                     <p>
                       <strong className="text-black">Android (Chrome):</strong> Abre el menú{' '}
                       <strong className="text-black">⋮</strong> y elige{' '}
@@ -105,7 +119,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                     </p>
                   </div>
                   <div className="flex items-start gap-3">
-                    <Share className="w-5 h-5 text-black shrink-0 mt-0.5" />
+                    <Share className="w-5 h-5 text-neutral-900 shrink-0 mt-0.5" />
                     <p>
                       <strong className="text-black">iPhone / iPad (Safari):</strong> Toca{' '}
                       <strong className="text-black">Compartir</strong> y elige{' '}
@@ -113,7 +127,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                     </p>
                   </div>
                   <div className="flex items-start gap-3">
-                    <Monitor className="w-5 h-5 text-black shrink-0 mt-0.5" />
+                    <Monitor className="w-5 h-5 text-neutral-900 shrink-0 mt-0.5" />
                     <p>
                       <strong className="text-black">Computadora (Chrome / Edge):</strong> Haz clic
                       en el ícono de instalación en la barra de direcciones.
@@ -126,7 +140,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
             <button
               type="button"
               onClick={() => setShowGuide(false)}
-              className="mt-6 w-full min-h-[48px] rounded-xl bg-black text-white font-semibold text-sm hover:bg-neutral-800 transition-colors cursor-pointer"
+              className="mt-6 w-full min-h-[48px] rounded-xl bg-blue-600 text-white font-semibold text-sm hover:bg-blue-700 transition-colors cursor-pointer"
             >
               Entendido
             </button>
